@@ -46,6 +46,17 @@ enum DataKey {
     Stream(u64),
 }
 
+// Renew entries only when they are approaching expiry. The Soroban host clamps
+// extensions to the network's max_entry_ttl.
+const TTL_THRESHOLD: u32 = 100_000;
+const TTL_EXTEND_TO: u32 = 500_000;
+
+fn extend_instance_ttl(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
 /// floor(amount * (t - start) / (end - start)), clamped to [0, amount].
 pub fn vested_at(amount: i128, start: u64, end: u64, t: u64) -> i128 {
     if t <= start {
@@ -65,14 +76,23 @@ fn effective_time(s: &Stream, now: u64) -> u64 {
 }
 
 fn load(env: &Env, id: u64) -> Result<Stream, Error> {
-    env.storage()
-        .persistent()
-        .get(&DataKey::Stream(id))
-        .ok_or(Error::StreamNotFound)
+    extend_instance_ttl(env);
+    let key = DataKey::Stream(id);
+    let stream = env.storage().persistent().get(&key);
+    if stream.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+    stream.ok_or(Error::StreamNotFound)
 }
 
 fn save(env: &Env, id: u64, s: &Stream) {
-    env.storage().persistent().set(&DataKey::Stream(id), s);
+    let key = DataKey::Stream(id);
+    env.storage().persistent().set(&key, s);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
 }
 
 fn entitlement(s: &Stream, r: &Recipient, now: u64) -> i128 {
@@ -112,7 +132,11 @@ impl StreamingContract {
                 return Err(Error::InvalidRecipients);
             }
             total += shares;
-            rs.push_back(Recipient { address, shares, withdrawn: 0 });
+            rs.push_back(Recipient {
+                address,
+                shares,
+                withdrawn: 0,
+            });
         }
         if total != 100 {
             return Err(Error::InvalidRecipients);
@@ -120,8 +144,10 @@ impl StreamingContract {
 
         token::Client::new(&env, &token).transfer(&payer, &env.current_contract_address(), &amount);
 
+        extend_instance_ttl(&env);
         let id: u64 = env.storage().instance().get(&DataKey::Counter).unwrap_or(0) + 1;
         env.storage().instance().set(&DataKey::Counter, &id);
+        extend_instance_ttl(&env);
         let stream = Stream {
             payer: payer.clone(),
             recipients: rs,
@@ -132,7 +158,8 @@ impl StreamingContract {
             cancelled_at: None,
         };
         save(&env, id, &stream);
-        env.events().publish((symbol_short!("created"), id), (payer, amount));
+        env.events()
+            .publish((symbol_short!("created"), id), (payer, amount));
         Ok(id)
     }
 
@@ -184,7 +211,8 @@ impl StreamingContract {
         s.recipients.set(i, r);
         save(&env, id, &s);
         token::Client::new(&env, &s.token).transfer(&env.current_contract_address(), &who, &amount);
-        env.events().publish((symbol_short!("withdrew"), id), (who, amount));
+        env.events()
+            .publish((symbol_short!("withdrew"), id), (who, amount));
         Ok(())
     }
 
@@ -209,7 +237,8 @@ impl StreamingContract {
                 &refund,
             );
         }
-        env.events().publish((symbol_short!("cancelled"), id), refund);
+        env.events()
+            .publish((symbol_short!("cancelled"), id), refund);
         Ok(refund)
     }
 }
