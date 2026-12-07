@@ -2,6 +2,7 @@
 *~
 build/
 Cargo.lock
+!contracts/Cargo.lock
 contracts/target/
 coverage/
 dist/
