@@ -238,7 +238,6 @@ impl StreamingContract {
 
         token::Client::new(&env, &token).transfer(&payer, &env.current_contract_address(), &amount);
 
-        extend_instance_ttl(&env);
         let id: u64 = env.storage().instance().get(&DataKey::Counter).unwrap_or(0) + 1;
         env.storage().instance().set(&DataKey::Counter, &id);
         extend_instance_ttl(&env);

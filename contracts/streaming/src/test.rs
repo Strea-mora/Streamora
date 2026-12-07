@@ -936,3 +936,217 @@ fn cancellation_refunds_only_unvested_amount_after_prior_withdrawal() {
     assert_eq!(c.token.balance(&c.bob), 300);
     assert_eq!(c.token.balance(&c.client.address), 0);
 }
+
+#[test]
+fn create_rejects_more_than_ten_recipients() {
+    let c = setup();
+    let mut recipients = Vec::new(&c.env);
+    for _ in 0..10 {
+        recipients.push_back((Address::generate(&c.env), 9u32));
+    }
+    recipients.push_back((Address::generate(&c.env), 10u32));
+    assert_eq!(
+        c.client
+            .try_create_stream(&c.payer, &recipients, &c.token.address, &1000, &1000, &2000,),
+        Err(Ok(Error::InvalidRecipients)),
+    );
+    assert_eq!(c.token.balance(&c.payer), 10_000);
+    assert_eq!(c.token.balance(&c.client.address), 0);
+}
+
+#[test]
+fn create_rejects_zero_recipient_share() {
+    let c = setup();
+    let recipients = vec![&c.env, (c.alice.clone(), 0u32), (c.bob.clone(), 100u32)];
+    assert_eq!(
+        c.client
+            .try_create_stream(&c.payer, &recipients, &c.token.address, &1000, &1000, &2000,),
+        Err(Ok(Error::InvalidRecipients)),
+    );
+    assert_eq!(c.token.balance(&c.payer), 10_000);
+    assert_eq!(c.token.balance(&c.client.address), 0);
+}
+
+#[test]
+fn create_rejects_share_above_hundred() {
+    let c = setup();
+    let recipients = vec![&c.env, (c.alice.clone(), 101u32)];
+    assert_eq!(
+        c.client
+            .try_create_stream(&c.payer, &recipients, &c.token.address, &1000, &1000, &2000,),
+        Err(Ok(Error::InvalidRecipients)),
+    );
+    assert_eq!(c.token.balance(&c.payer), 10_000);
+    assert_eq!(c.token.balance(&c.client.address), 0);
+}
+
+#[test]
+fn cancel_before_start_refunds_everything() {
+    let c = setup();
+    let id = c.client.create_stream(
+        &c.payer,
+        &vec![&c.env, (c.alice.clone(), 60u32), (c.bob.clone(), 40u32)],
+        &c.token.address,
+        &1000,
+        &1500,
+        &2500,
+    );
+    assert_eq!(c.token.balance(&c.payer), 9_000);
+    assert_eq!(c.token.balance(&c.client.address), 1_000);
+
+    assert_eq!(c.client.cancel_stream(&id), 1_000);
+    assert_eq!(c.client.get_stream(&id).cancelled_at, Some(1000));
+    assert_eq!(c.token.balance(&c.payer), 10_000);
+    assert_eq!(c.token.balance(&c.client.address), 0);
+    assert_eq!(c.token.balance(&c.alice), 0);
+    assert_eq!(c.token.balance(&c.bob), 0);
+    c.env.ledger().set_timestamp(3000);
+    assert_eq!(c.client.get_withdrawable(&id, &c.alice), 0);
+    assert_eq!(c.client.get_withdrawable(&id, &c.bob), 0);
+}
+
+#[test]
+fn cancel_after_end_refunds_zero_without_token_transfer() {
+    let c = setup();
+    let id = create(&c);
+    c.env.ledger().set_timestamp(2500);
+    assert_eq!(c.client.cancel_stream(&id), 0);
+    assert_eq!(c.client.get_stream(&id).cancelled_at, Some(2500));
+    assert_eq!(c.token.balance(&c.payer), 9_000);
+    assert_eq!(c.token.balance(&c.client.address), 1_000);
+    assert_eq!(c.token.balance(&c.alice), 0);
+    assert_eq!(c.token.balance(&c.bob), 0);
+    c.client.withdraw(&id, &c.alice, &600);
+    c.client.withdraw(&id, &c.bob, &400);
+    assert_eq!(c.token.balance(&c.client.address), 0);
+    assert_eq!(c.token.balance(&c.alice), 600);
+    assert_eq!(c.token.balance(&c.bob), 400);
+}
+
+#[test]
+fn cancelled_withdrawable_stays_frozen_as_ledger_advances() {
+    let c = setup();
+    let id = create(&c);
+    c.env.ledger().set_timestamp(1250);
+    c.client.withdraw(&id, &c.alice, &50);
+    assert_eq!(c.client.cancel_stream(&id), 750);
+    for now in [1250u64, 1500, 2000, 10_000] {
+        c.env.ledger().set_timestamp(now);
+        assert_eq!(c.client.get_withdrawable(&id, &c.alice), 100);
+        assert_eq!(c.client.get_withdrawable(&id, &c.bob), 100);
+    }
+    assert_eq!(c.token.balance(&c.payer), 9_750);
+    assert_eq!(c.token.balance(&c.alice), 50);
+    assert_eq!(c.token.balance(&c.bob), 0);
+    assert_eq!(c.token.balance(&c.client.address), 200);
+    c.client.withdraw(&id, &c.alice, &100);
+    c.client.withdraw(&id, &c.bob, &100);
+    assert_eq!(c.token.balance(&c.client.address), 0);
+}
+
+#[test]
+fn get_stream_reports_current_state_and_withdrawn_shares() {
+    let c = setup();
+    let id = create(&c);
+    let initial = c.client.get_stream(&id);
+    assert_eq!(initial.payer, c.payer);
+    assert_eq!(initial.token, c.token.address);
+    assert_eq!(initial.amount, 1_000);
+    assert_eq!(initial.start_time, 1_000);
+    assert_eq!(initial.end_time, 2_000);
+    assert_eq!(initial.cancelled_at, None);
+    assert_eq!(initial.recipients.len(), 2);
+    let first = initial.recipients.get(0).unwrap();
+    let second = initial.recipients.get(1).unwrap();
+    assert_eq!(
+        (first.address, first.shares, first.withdrawn),
+        (c.alice.clone(), 60, 0)
+    );
+    assert_eq!(
+        (second.address, second.shares, second.withdrawn),
+        (c.bob.clone(), 40, 0)
+    );
+
+    c.env.ledger().set_timestamp(1500);
+    c.client.withdraw(&id, &c.alice, &100);
+    assert_eq!(
+        c.client
+            .get_stream(&id)
+            .recipients
+            .get(0)
+            .unwrap()
+            .withdrawn,
+        100
+    );
+    assert_eq!(c.token.balance(&c.payer), 9_000);
+    assert_eq!(c.token.balance(&c.alice), 100);
+    assert_eq!(c.token.balance(&c.client.address), 900);
+}
+
+#[test]
+fn get_vested_amount_uses_supplied_timestamp_and_ignores_cancellation() {
+    let c = setup();
+    let id = create(&c);
+    for (at, expected) in [
+        (900u64, 0),
+        (1000, 0),
+        (1250, 250),
+        (2000, 1000),
+        (3000, 1000),
+    ] {
+        assert_eq!(c.client.get_vested_amount(&id, &at), expected);
+    }
+    c.env.ledger().set_timestamp(1250);
+    assert_eq!(c.client.cancel_stream(&id), 750);
+    assert_eq!(c.client.get_vested_amount(&id, &3000), 1_000);
+    assert_eq!(c.client.get_withdrawable(&id, &c.alice), 150);
+    assert_eq!(c.token.balance(&c.payer), 9_750);
+    assert_eq!(c.token.balance(&c.client.address), 250);
+}
+
+#[test]
+fn missing_stream_queries_return_stream_not_found() {
+    let c = setup();
+    assert_eq!(
+        c.client.try_get_stream(&999),
+        Err(Ok(Error::StreamNotFound))
+    );
+    assert_eq!(
+        c.client.try_get_vested_amount(&999, &1500),
+        Err(Ok(Error::StreamNotFound)),
+    );
+    assert_eq!(
+        c.client.try_get_withdrawable(&999, &c.alice),
+        Err(Ok(Error::StreamNotFound)),
+    );
+    assert_eq!(c.token.balance(&c.payer), 10_000);
+    assert_eq!(c.token.balance(&c.client.address), 0);
+}
+
+#[test]
+fn cancelling_then_draining_recipients_leaves_no_rounding_dust() {
+    let c = setup();
+    let id = create(&c);
+    c.env.ledger().set_timestamp(1101);
+    assert_eq!(c.client.get_vested_amount(&id, &1101), 101);
+    assert_eq!(c.client.cancel_stream(&id), 899);
+    let alice_claim = c.client.get_withdrawable(&id, &c.alice);
+    let bob_claim = c.client.get_withdrawable(&id, &c.bob);
+    assert_eq!(alice_claim + bob_claim, 101);
+    assert_eq!(c.token.balance(&c.client.address), 101);
+    c.client.withdraw(&id, &c.alice, &alice_claim);
+    c.client.withdraw(&id, &c.bob, &bob_claim);
+    assert_eq!(c.client.get_withdrawable(&id, &c.alice), 0);
+    assert_eq!(c.client.get_withdrawable(&id, &c.bob), 0);
+    assert_eq!(c.token.balance(&c.payer), 9_899);
+    assert_eq!(c.token.balance(&c.alice), alice_claim);
+    assert_eq!(c.token.balance(&c.bob), bob_claim);
+    assert_eq!(c.token.balance(&c.client.address), 0);
+    assert_eq!(
+        c.token.balance(&c.payer)
+            + c.token.balance(&c.alice)
+            + c.token.balance(&c.bob)
+            + c.token.balance(&c.client.address),
+        10_000,
+    );
+}

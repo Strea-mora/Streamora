@@ -30,17 +30,21 @@ The `@streamora/sdk` package provides:
 - **No Private Key Storage**: SDK prepares transactions; caller controls signing
 
 **Key Interfaces:**
-```typescript
-interface Stream {
-  id: string;
-  payer: string;
-  recipient: string;
-  token: string;
-  amount: bigint;
-  startTime: number;
-  endTime: number;
-  withdrawn: bigint;
-  isCancelled: boolean;
+```rust
+struct Recipient {
+  pub address: Address,
+  pub shares: u32,        // 1..=100; recipient shares sum to 100
+  pub withdrawn: i128,
+}
+
+struct Stream {
+  pub payer: Address,
+  pub recipients: Vec<Recipient>,
+  pub token: Address,
+  pub amount: i128,
+  pub start_time: u64,
+  pub end_time: u64,
+  pub cancelled_at: Option<u64>,
 }
 ```
 
@@ -98,11 +102,23 @@ The web application provides:
 
 ## Contract State
 
-Each stream maintains:
-- Stream metadata (parties, token, amount, times)
-- Withdrawal history (withdrawn amount)
-- Cancellation status
-- Owner/authorization information
+Each stream maintains its payer, a vector of unique recipients and their shares and withdrawn amounts, token, amount, start and end times, and optional cancellation timestamp. The payer must authorize creation and cancellation; each recipient must authorize their withdrawals.
+
+## Storage & TTL
+
+Soroban contract data lives in ledger entries with a time-to-live (TTL). The contract uses `TTL_THRESHOLD = 100_000` and `TTL_EXTEND_TO = 500_000`; Soroban may clamp the requested extension to the network's maximum entry TTL.
+
+- **Persistent stream entries** (`DataKey::Stream`): `load()` extends the entry only when it exists, and `save()` sets the entry and extends its TTL. `load()` is used by stream getters, withdrawals, and cancellation; `save()` is used when a stream is created, withdrawn from, or cancelled. A missing stream does not receive a persistent-entry extension.
+- **Contract instance storage**: `extend_instance_ttl()` renews the instance TTL from `load()`, including for read calls and before a missing-stream error. `create_stream()` also renews it after updating the stream counter. Consequently, calls that load a stream renew instance storage, while standalone storage writes do not each trigger a separate instance extension.
+
+The threshold is the remaining TTL below which the contract requests renewal to the target. At approximately five seconds per ledger, these values represent about 5.7 days and 28.9 days, respectively.
+
+### TTL Constants
+
+| Constant | Value | Description |
+|---|---|---|
+| `TTL_THRESHOLD` | 100,000 ledgers | Remaining TTL below which renewal is requested |
+| `TTL_EXTEND_TO` | 500,000 ledgers | Requested new TTL after renewal |
 
 ## SDK vs. Smart Contract Responsibilities
 
