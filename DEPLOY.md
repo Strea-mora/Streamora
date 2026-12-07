@@ -14,7 +14,7 @@ stellar keys generate me --network testnet --fund
 bash scripts/deploy-testnet.sh
 ```
 
-Build for `wasm32v1-none`. The default `wasm32-unknown-unknown` output from recent Rust versions is rejected by the network.
+Use Rust 1.84 or newer; `wasm32v1-none` is available on stable starting with Rust 1.84. Build for `wasm32v1-none`. The default `wasm32-unknown-unknown` output from recent Rust versions is rejected by the network.
 
 Never commit secret keys. `.env.local` is git-ignored.
 

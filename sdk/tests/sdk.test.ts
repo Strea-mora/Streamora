@@ -1,7 +1,9 @@
 import { describe, it, expect, vi } from "vitest";
+import { Address, Keypair } from "@stellar/stellar-sdk";
 import {
   calculateVestedAmount,
   calculateWithdrawable,
+  recipientEntitlements,
   recipientEntitlement,
   parseUnits,
   formatUnits,
@@ -13,6 +15,37 @@ import {
 const A = "GDHLHKGQFWANAUZF4Z7LI7IJQF4IEUFPMLFVIF7OSQC5K335K5FLKYQE";
 const B = "GBBD47UZM2HO7K4E2YSQWPHWVXJ35Z5GBHB5ETUVFSXLBF2ZKOZWS7AG";
 const TOKEN = "CABJ22MJTXMZHACHV25MFD6ECVRQ3NRUJ2HYB2B4LVP3PQ6R2N72RN3K";
+
+function canonicalRecipients(shares: number[]) {
+  const addresses = Array.from({ length: shares.length }, () => Keypair.random().publicKey());
+  addresses.sort((left, right) => Buffer.compare(
+    Address.fromString(left).toScAddress().toXDR(),
+    Address.fromString(right).toScAddress().toXDR()
+  ));
+  return shares.map((share, index) => ({ address: addresses[index], shares: share }));
+}
+
+function referenceSchedule(vested: bigint, recipients: { address: string; shares: number }[]) {
+  const allocations = recipients.map(() => 0n);
+  const addressOrder = recipients.map((_, index) => index).sort((left, right) =>
+    Buffer.compare(
+      Address.fromString(recipients[left].address).toScAddress().toXDR(),
+      Address.fromString(recipients[right].address).toScAddress().toXDR()
+    )
+  );
+  const ranks = new Array<number>(recipients.length);
+  addressOrder.forEach((index, rank) => { ranks[index] = rank; });
+  for (let step = 1n; step <= vested; step++) {
+    let next = 0;
+    for (let index = 1; index < recipients.length; index++) {
+      const score = step * BigInt(recipients[index].shares) - 100n * allocations[index];
+      const nextScore = step * BigInt(recipients[next].shares) - 100n * allocations[next];
+      if (score > nextScore || (score === nextScore && ranks[index] < ranks[next])) next = index;
+    }
+    allocations[next]++;
+  }
+  return allocations;
+}
 
 describe("vesting math (mirrors contract)", () => {
   it("boundaries", () => {
@@ -32,7 +65,46 @@ describe("vesting math (mirrors contract)", () => {
     expect(calculateWithdrawable(100n, 100n)).toBe(0n);
     expect(calculateWithdrawable(50n, 80n)).toBe(0n);
   });
-  it("recipient entitlement floors", () => expect(recipientEntitlement(1000n, 33)).toBe(330n));
+  it("allocates a tied 50/50 unit to the first canonical address", () => {
+    const recipients = canonicalRecipients([50, 50]);
+    expect(recipientEntitlements(1n, recipients)).toEqual([1n, 0n]);
+    expect(recipientEntitlement(1n, recipients, recipients[0].address)).toBe(1n);
+  });
+  it("matches the contract's sequential reference for uneven and multi-recipient shares", () => {
+    const compositions = [
+      [60, 40],
+      [33, 67],
+      [25, 25, 50],
+      [1, 1, 1, 1, 3, 69, 11, 13],
+      [8, 7, 4, 23, 23, 3, 3, 23, 3, 3],
+    ];
+    for (const shares of compositions) {
+      const recipients = canonicalRecipients(shares);
+      for (let vested = 0n; vested <= 201n; vested++) {
+        expect(recipientEntitlements(vested, recipients)).toEqual(
+          referenceSchedule(vested, recipients)
+        );
+      }
+    }
+  });
+  it("matches the contract regression example at 46 vested units", () => {
+    const recipients = canonicalRecipients([1, 1, 1, 1, 3, 69, 11, 13]);
+    expect(recipientEntitlements(46n, recipients)).toEqual([1n, 1n, 0n, 0n, 1n, 32n, 5n, 6n]);
+  });
+  it("handles zero, fully vested, and very large amounts with bigint arithmetic", () => {
+    const recipients = canonicalRecipients([60, 40]);
+    expect(recipientEntitlements(0n, recipients)).toEqual([0n, 0n]);
+    expect(recipientEntitlements(1000n, recipients)).toEqual([600n, 400n]);
+
+    const amount = (1n << 127n) - 1n;
+    const actual = recipientEntitlements(amount, recipients);
+    const partial = referenceSchedule(amount % 100n, recipients);
+    expect(actual).toEqual([
+      (amount / 100n) * 60n + partial[0],
+      (amount / 100n) * 40n + partial[1],
+    ]);
+    expect(actual.reduce((sum, allocation) => sum + allocation, 0n)).toBe(amount);
+  });
 });
 
 describe("units", () => {
@@ -80,13 +152,35 @@ describe("errors", () => {
 describe("StreamoraClient", () => {
   it("rejects invalid contract id", () =>
     expect(() => new StreamoraClient({ network: "testnet", contractId: "nope" })).toThrow());
-  it("computes withdrawable locally, freezing at cancellation", () => {
+  it("computes contract-matching withdrawable locally, freezing at cancellation", () => {
+    const recipients = canonicalRecipients([60, 40]).map((recipient) => ({
+      ...recipient,
+      withdrawn: 0n,
+    }));
     const s = {
       id: 1n, payer: B, token: TOKEN, amount: 1000n, startTime: 1000, endTime: 2000, cancelledAt: 1250,
-      recipients: [{ address: A, shares: 60, withdrawn: 0n }],
+      recipients,
     };
-    expect(StreamoraClient.withdrawableAt(s, A, 1500)).toBe(150n);
-    expect(StreamoraClient.withdrawableAt(s, B, 1500)).toBe(0n);
+    expect(StreamoraClient.withdrawableAt(s, recipients[0].address, 1500)).toBe(150n);
+    expect(StreamoraClient.withdrawableAt(s, recipients[1].address, 1500)).toBe(100n);
+  });
+  it("uses the contract allocation for local withdrawable previews", () => {
+    const recipients = canonicalRecipients([50, 50]).map((recipient) => ({
+      ...recipient,
+      withdrawn: 0n,
+    }));
+    const s = {
+      id: 1n,
+      payer: A,
+      token: TOKEN,
+      amount: 1n,
+      startTime: 0,
+      endTime: 1,
+      cancelledAt: null,
+      recipients,
+    };
+    expect(StreamoraClient.withdrawableAt(s, recipients[0].address, 1)).toBe(1n);
+    expect(StreamoraClient.withdrawableAt(s, recipients[1].address, 1)).toBe(0n);
   });
   it("blocks invalid create before any network call", () => {
     const c = new StreamoraClient({ network: "testnet", contractId: TOKEN });

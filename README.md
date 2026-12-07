@@ -21,7 +21,7 @@ Streaming payments are fundamental to modern finance—payroll, vendor contracts
 
 ### Prerequisites
 
-- **Rust 1.70+** with Soroban tools
+- **Rust 1.84+** with Soroban tools (required for the stable `wasm32v1-none` target)
 - **Node.js 18+**
 - **A Stellar testnet wallet** (Freighter or equivalent)
 

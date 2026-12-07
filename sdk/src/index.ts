@@ -17,6 +17,7 @@ export { parseUnits, formatUnits } from "./units.js";
 export {
   calculateVestedAmount,
   calculateWithdrawable,
+  recipientEntitlements,
   recipientEntitlement,
   isValidAddress,
   isValidContractId,
@@ -24,3 +25,4 @@ export {
   formatDate,
   formatDuration,
 } from "./utils.js";
+export type { RecipientShare } from "./utils.js";

@@ -115,7 +115,7 @@ export class StreamoraClient {
     if (!r) return 0n;
     const t = stream.cancelledAt !== null ? Math.min(now, stream.cancelledAt) : now;
     const vested = calculateVestedAmount(stream.amount, stream.startTime, stream.endTime, t);
-    return calculateWithdrawable(recipientEntitlement(vested, r.shares), r.withdrawn);
+    return calculateWithdrawable(recipientEntitlement(vested, stream.recipients, who), r.withdrawn);
   }
 
   prepareCreateStream(p: CreateStreamParams): Promise<PreparedTransaction> {
@@ -176,4 +176,3 @@ export class StreamoraClient {
     }
   }
 }
-

@@ -7,7 +7,7 @@ export default function GettingStarted() {
         <section>
           <h2 className="text-3xl font-bold mb-4">Prerequisites</h2>
           <ul className="list-disc list-inside space-y-2 text-gray-600">
-            <li>Rust 1.70+ with Soroban tools</li>
+            <li>Rust 1.84+ with Soroban tools (required for the stable wasm32v1-none target)</li>
             <li>Node.js 18+</li>
             <li>A Stellar testnet wallet (Freighter recommended)</li>
           </ul>
@@ -45,8 +45,8 @@ cargo install soroban-cli`}</code>
           <h2 className="text-3xl font-bold mb-4">Build the Smart Contract</h2>
           <p className="text-gray-600 mb-4">Compile the Soroban contract:</p>
           <pre className="bg-gray-100 p-4 rounded overflow-x-auto">
-            <code>{`cd contracts/streaming
-cargo build --target wasm32-unknown-unknown --release`}</code>
+            <code>{`rustup target add wasm32v1-none
+cargo build --manifest-path contracts/Cargo.toml --target wasm32v1-none --release -p streamora-streaming`}</code>
           </pre>
         </section>
 
@@ -57,8 +57,8 @@ cargo build --target wasm32-unknown-unknown --release`}</code>
           </p>
           <pre className="bg-gray-100 p-4 rounded overflow-x-auto">
             <code>{`soroban contract deploy \\
-  --wasm target/wasm32-unknown-unknown/release/streamora_streaming.wasm \\
-  --source-account <your-account> \\
+  --wasm contracts/target/wasm32v1-none/release/streamora_streaming.wasm \\
+  --source-account <identity-name> \\
   --network testnet`}</code>
           </pre>
         </section>
