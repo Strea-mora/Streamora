@@ -24,9 +24,9 @@ Streaming payments are fundamental to modern finance—payroll, vendor contracts
 
 ### Prerequisites
 
+- **Rust 1.84+** and the `wasm32v1-none` target for building the Soroban contract
 - **Node.js 18+** and npm
-- **Recent stable Rust** for contract tests (optional for web development)
-- **Freighter on Stellar testnet** for wallet-backed features (optional for public pages)
+- **A Stellar testnet wallet** (such as Freighter) for wallet-backed features
 
 ### Local Development
 
@@ -143,7 +143,7 @@ At time `t`:
 - If `t ≥ end_time`: vested = amount
 - Otherwise: vested = `floor(amount * (t - start_time) / (end_time - start_time))`
 
-For each recipient: entitlement = floor(vested × shares / 100); withdrawable = entitlement − that recipient's withdrawn amount. Cancellation freezes vesting at the cancellation timestamp.
+The contract distributes vested token units with a deterministic largest-deficit schedule. It calculates complete 100-unit blocks directly, then schedules any remaining units one at a time, assigning each to the recipient with the greatest weighted deficit (`step within the block × shares − 100 × units already allocated in the block`). Ties are broken by canonical Stellar address order, independent of recipient input order. A recipient's withdrawable amount is their allocation under this schedule minus their prior withdrawals. Cancellation freezes vesting at the cancellation timestamp.
 
 ### Key Functions
 

@@ -4,7 +4,7 @@
 
 ### Core Concepts
 
-**Stream**: A time-based payment agreement where a payer commits funds to accrue linearly over time, and a recipient can withdraw accumulated amounts.
+**Stream**: A time-based payment agreement where a payer commits funds to accrue linearly over time, and one or more recipients can withdraw their allocated accumulated amounts.
 
 **Vesting**: The process by which a stream amount becomes available for withdrawal over time.
 
@@ -15,16 +15,20 @@
 A stream is defined by:
 
 ```
+struct Recipient {
+  address: Address,
+  shares: u32,             // 1..=100; all recipient shares sum to 100
+  withdrawn: i128,         // Amount already withdrawn by this recipient
+}
+
 struct Stream {
-  id: String,              // Unique identifier
-  payer: Address,          // Party funding the stream
-  recipient: Address,      // Party receiving the stream
-  token: Address,          // Token contract address
-  amount: i128,            // Total amount being streamed
-  startTime: u64,          // Stream start (Unix timestamp)
-  endTime: u64,            // Stream end (Unix timestamp)
-  withdrawn: i128,         // Amount already withdrawn
-  isCancelled: bool,       // Whether stream is cancelled
+  payer: Address,
+  recipients: Vec<Recipient>,
+  token: Address,
+  amount: i128,
+  start_time: u64,
+  end_time: u64,
+  cancelled_at: Option<u64>,
 }
 ```
 
@@ -41,43 +45,88 @@ else:
   vested = floor(amount * (t - startTime) / (endTime - startTime))
 ```
 
-The withdrawable amount is:
+For each recipient `i`, the withdrawable amount is:
 
 ```
-withdrawable = max(0, vested - withdrawn)
+recipient_vested = allocations(recipients, vested)[i]
+withdrawable = max(0, recipient_vested - recipients[i].withdrawn)
 ```
+
+`withdrawn` is maintained per recipient and is increased only by that recipient's
+withdrawal amount.
 
 ### Integer Arithmetic
 
 All calculations use integer arithmetic to avoid floating-point precision issues:
 
 - `amount`: i128 (supports large values and decimals via unit conversion)
-- `vested`: Computed as `amount * (t - startTime) / (endTime - startTime)` with floor division
-- `withdrawn`: i128, tracks cumulative withdrawals
+- `vested`: Computed with quotient/remainder decomposition so intermediate multiplication cannot overflow i128; division rounds down
+- Each recipient's `withdrawn`: i128, tracks cumulative withdrawals for that recipient
 
 Tokens are represented in their smallest unit (e.g., stroops for Stellar):
 - 1 XLM = 10,000,000 stroops
-- SDK provides `toSmallestUnit()` and `fromSmallestUnit()` helpers
+- The SDK provides `parseUnits()` and `formatUnits()` helpers.
+
+### Recipient Allocation and Rounding
+
+Recipient addresses must be unique. Their shares are whole-number percentages
+that sum to 100. Vested token units are indivisible, so fractional percentage
+results need a deterministic whole-unit allocation policy.
+
+For each next vested unit at total `t`, the schedule awards that unit to the
+recipient with the greatest weighted deficit:
+
+```
+D_i(t) = t * shares_i - 100 * allocated_i
+```
+
+`allocated_i` is that recipient's allocation before the next unit is assigned.
+Equal deficits are resolved by canonical Stellar address order, independent
+of the input recipient order. The schedule assigns one indivisible unit at a
+time, so allocations are nonnegative, sum exactly to `V`, and never decrease
+as `V` increases. Withdrawals and cancellation use the same allocation
+function; previous withdrawals are deducted from each recipient's resulting
+entitlement.
+
+The score state repeats every 100 units: over a complete 100-unit block,
+recipient `i` receives `shares_i` units, returning its score to the same value.
+The contract therefore computes the complete blocks directly and schedules at
+most the remaining 99 units. This is equivalent to awarding every unit in
+sequence while avoiding work proportional to the stream amount.
+
+This monotone policy does not guarantee a universal one-smallest-unit bound
+from each recipient's exact fractional quota. Some recipients can temporarily
+be over- or under-quota by more than one unit. For example, with shares
+`8/7/4/23/23/3/3/23/3/3`, a vested total of 22, and recipients in canonical
+address order, one 23% recipient receives 4 units rather than its exact
+5.06-unit quota. That trade-off is necessary to preserve cumulative
+entitlements: largest-remainder apportionment is closer to quota at a fixed
+total but can reduce a recipient's allocation when the total increases. The
+deficit schedule instead prioritizes exact accounting, monotonicity, and
+deterministic tie-breaking; withdrawals remain capped by its resulting
+allocation.
 
 ## Operations
 
 ### 1. Create Stream
 
-**Function:** `create_stream(payer, recipient, token, amount, start_time, end_time)`
+**Function:** `create_stream(payer, recipients, token, amount, start_time, end_time)`
 
 **Preconditions:**
-- Caller is authorized (typically payer or contract owner)
-- `recipient` is a valid address
+- Payer is authorized
+- There are 1-10 unique recipient addresses
+- Each recipient has 1-100 whole-number percentage shares, summing to 100
 - `token` is a valid contract address
 - `amount > 0`
 - `start_time < end_time`
-- `start_time >= current_time` (cannot start in past)
-- Payer has sufficient balance and approves token transfer
+- `end_time > current_time` (the start time may be in the past)
+- Payer authorizes the contract call and the token transfer; the token contract
+  must accept the transfer and the payer must have sufficient balance
 
 **Effects:**
 - Create stream with unique ID
 - Transfer `amount` of token from payer to contract (escrowed)
-- Emit `StreamCreated` event
+- Emit the `created` event
 - Return stream ID
 
 **Error Cases:**
@@ -98,7 +147,7 @@ Tokens are represented in their smallest unit (e.g., stroops for Stellar):
 
 ### 3. Get Vested Amount
 
-**Function:** `get_vested_amount(stream_id, timestamp) -> u128`
+**Function:** `get_vested_amount(stream_id, timestamp) -> i128`
 
 **Returns:** Amount vested at the given timestamp
 
@@ -108,23 +157,23 @@ Tokens are represented in their smallest unit (e.g., stroops for Stellar):
 
 ### 4. Withdraw
 
-**Function:** `withdraw(stream_id, amount)`
+**Function:** `withdraw(stream_id, who, amount)`
 
 **Preconditions:**
-- Caller is the recipient
-- Stream is not cancelled
+- Caller is one of the stream recipients
+- Stream exists
 - `amount > 0`
-- `amount <= withdrawable_amount`
+- `amount <=` that recipient's withdrawable entitlement
 - Contract has sufficient balance (escrowed)
 
 **Effects:**
-- Increment stream's `withdrawn` counter
+- Increment only the matching recipient's `withdrawn` value
 - Transfer `amount` of token from contract to recipient
-- Emit `Withdrawn` event
+- Emit the `withdrew` event
 - Return confirmation
 
 **Error Cases:**
-- Stream not found or cancelled
+- Stream not found
 - Caller is not recipient
 - Amount exceeds withdrawable balance
 - Token transfer failure
@@ -139,38 +188,44 @@ Tokens are represented in their smallest unit (e.g., stroops for Stellar):
 - Vesting freezes at the cancellation timestamp (`cancelled_at`).
 - The unvested remainder (`amount - vested`) is refunded to the payer immediately.
 - Recipients keep their vested share and can still withdraw it after cancellation.
-- Per-recipient floor-division dust stays escrowed in the contract.
+- The vested amount is allocated using the recipient rounding policy above; prior withdrawals remain deducted from each recipient's allocation.
 
 ## Events
 
-### StreamCreated
+### `created`
+
+Published by `create_stream`.
+
+**Topics:** `(symbol_short!("created"), stream_id: u64)`
+
+**Data:** `(payer: Address, amount: i128)`
+
 ```
-event StreamCreated {
-  streamId: string,
-  payer: address,
-  recipient: address,
-  token: address,
-  amount: i128,
-  startTime: u64,
-  endTime: u64,
-}
+env.events().publish((symbol_short!("created"), id), (payer, amount))
 ```
 
-### Withdrawn
+### `withdrew`
+
+Published by `withdraw`.
+
+**Topics:** `(symbol_short!("withdrew"), stream_id: u64)`
+
+**Data:** `(recipient: Address, amount: i128)`
+
 ```
-event Withdrawn {
-  streamId: string,
-  amount: i128,
-  timestamp: u64,
-}
+env.events().publish((symbol_short!("withdrew"), id), (who, amount))
 ```
 
-### Cancelled (Planned)
+### `cancelled`
+
+Published by `cancel_stream`.
+
+**Topics:** `(symbol_short!("cancelled"), stream_id: u64)`
+
+**Data:** `refund: i128`
+
 ```
-event Cancelled {
-  streamId: string,
-  timestamp: u64,
-}
+env.events().publish((symbol_short!("cancelled"), id), refund)
 ```
 
 ## Token Handling
@@ -186,8 +241,8 @@ The protocol is token-agnostic. Any Stellar-compatible token can be used.
 
 ### MVP
 - No complex multi-signature
-- Payer authorization for creation (signature validation)
-- Recipient authorization for withdrawal (signature validation)
+- Payer authorization for creation and cancellation
+- Recipient authorization for withdrawal
 
 ### Future
 - Conditional authorization (e.g., third-party approvers)
@@ -197,14 +252,14 @@ The protocol is token-agnostic. Any Stellar-compatible token can be used.
 
 - All timestamps are Unix seconds (not milliseconds)
 - Contract uses Soroban's ledger time for current time
-- SDK converts from JavaScript milliseconds to seconds
+- SDK `startTime` and `endTime` inputs are Unix seconds; callers using JavaScript
+  millisecond timestamps must convert them to seconds before calling the SDK
 
 ## Limitations (MVP)
 
-1. **Single Recipient**: Streams have one recipient. Multi-recipient patterns require multiple streams.
-2. **Linear Vesting Only**: No curve-based, milestone-based, or recurring vesting.
-3. **Cancellation is payer-only** and cannot be undone.
-4. **No Pause/Resume**: Streams run continuously once created.
-5. **Fixed Time Bounds**: Cannot be extended or modified.
+1. **Linear Vesting Only**: No curve-based, milestone-based, or recurring vesting.
+2. **Cancellation is payer-only** and cannot be undone.
+3. **No Pause/Resume**: Streams run continuously once created.
+4. **Fixed Time Bounds**: Cannot be extended or modified.
 
 See ROADMAP for planned features.

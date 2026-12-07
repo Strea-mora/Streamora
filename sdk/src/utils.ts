@@ -1,3 +1,5 @@
+import { Address } from "@stellar/stellar-sdk";
+
 /** floor(amount * (t - start) / (end - start)), clamped to [0, amount]. Mirrors the contract. */
 export function calculateVestedAmount(
   amount: bigint,
@@ -15,9 +17,96 @@ export function calculateWithdrawable(entitled: bigint, withdrawn: bigint): bigi
   return a > 0n ? a : 0n;
 }
 
-/** A recipient's entitlement: floor(vested * shares / 100). */
-export function recipientEntitlement(vested: bigint, shares: number): bigint {
-  return (vested * BigInt(shares)) / 100n;
+export interface RecipientShare {
+  address: string;
+  shares: number;
+}
+
+function compareCanonicalAddresses(left: string, right: string): number {
+  const leftBytes = Address.fromString(left).toScAddress().toXDR();
+  const rightBytes = Address.fromString(right).toScAddress().toXDR();
+  const length = Math.min(leftBytes.length, rightBytes.length);
+  for (let index = 0; index < length; index++) {
+    if (leftBytes[index] !== rightBytes[index]) {
+      return leftBytes[index] - rightBytes[index];
+    }
+  }
+  return leftBytes.length - rightBytes.length;
+}
+
+/**
+ * Allocates every vested token unit using the contract's largest-deficit
+ * schedule. Complete 100-unit blocks allocate each recipient their share;
+ * only the remaining units need individual scheduling.
+ */
+export function recipientEntitlements(
+  vested: bigint,
+  recipients: readonly RecipientShare[]
+): bigint[] {
+  if (vested < 0n) throw new RangeError("Vested amount cannot be negative");
+  if (recipients.length < 1 || recipients.length > 10) {
+    throw new RangeError("Expected between 1 and 10 recipients");
+  }
+
+  const seen = new Set<string>();
+  const shares = recipients.map(({ address, shares }) => {
+    if (!Number.isInteger(shares) || shares < 1 || shares > 100) {
+      throw new RangeError("Recipient shares must be integers from 1 to 100");
+    }
+    if (seen.has(address)) throw new RangeError("Recipient addresses must be unique");
+    seen.add(address);
+    return BigInt(shares);
+  });
+  if (shares.reduce((total, share) => total + share, 0n) !== 100n) {
+    throw new RangeError("Recipient shares must sum to 100");
+  }
+
+  const wholeBlocks = vested / 100n;
+  const partialBlock = Number(vested % 100n);
+  const result = shares.map((share) => wholeBlocks * share);
+  if (partialBlock === 0) return result;
+
+  const addressOrder = recipients.map((_, index) => index);
+  addressOrder.sort((left, right) =>
+    compareCanonicalAddresses(recipients[left].address, recipients[right].address)
+  );
+  const addressRanks = new Array<number>(recipients.length);
+  addressOrder.forEach((recipientIndex, rank) => {
+    addressRanks[recipientIndex] = rank;
+  });
+
+  const partialAllocations = shares.map(() => 0n);
+  for (let step = 1n; step <= BigInt(partialBlock); step++) {
+    let next = -1;
+    for (let index = 0; index < shares.length; index++) {
+      if (partialAllocations[index] === shares[index]) continue;
+      if (next < 0) {
+        next = index;
+        continue;
+      }
+
+      const score = step * shares[index] - 100n * partialAllocations[index];
+      const nextScore = step * shares[next] - 100n * partialAllocations[next];
+      if (score > nextScore || (score === nextScore && addressRanks[index] < addressRanks[next])) {
+        next = index;
+      }
+    }
+    if (next < 0) throw new Error("Recipient shares cannot cover the remaining allocation");
+    partialAllocations[next]++;
+  }
+
+  return result.map((allocation, index) => allocation + partialAllocations[index]);
+}
+
+/** Returns one recipient's allocation under the contract's deterministic schedule. */
+export function recipientEntitlement(
+  vested: bigint,
+  recipients: readonly RecipientShare[],
+  address: string
+): bigint {
+  const index = recipients.findIndex((recipient) => recipient.address === address);
+  if (index < 0) return 0n;
+  return recipientEntitlements(vested, recipients)[index];
 }
 
 export function isValidAddress(address: string): boolean {

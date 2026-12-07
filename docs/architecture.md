@@ -30,17 +30,21 @@ The `@streamora/sdk` package provides:
 - **No Private Key Storage**: SDK prepares transactions; caller controls signing
 
 **Key Interfaces:**
-```typescript
-interface Stream {
-  id: string;
-  payer: string;
-  recipient: string;
-  token: string;
-  amount: bigint;
-  startTime: number;
-  endTime: number;
-  withdrawn: bigint;
-  isCancelled: boolean;
+```rust
+struct Recipient {
+  pub address: Address,
+  pub shares: u32,        // 1..=100; recipient shares sum to 100
+  pub withdrawn: i128,
+}
+
+struct Stream {
+  pub payer: Address,
+  pub recipients: Vec<Recipient>,
+  pub token: Address,
+  pub amount: i128,
+  pub start_time: u64,
+  pub end_time: u64,
+  pub cancelled_at: Option<u64>,
 }
 ```
 
@@ -98,27 +102,23 @@ The web application provides:
 
 ## Contract State
 
-Each stream maintains:
-- Stream metadata (parties, token, amount, times)
-- Withdrawal history (withdrawn amount)
-- Cancellation status
-- Owner/authorization information
+Each stream maintains its payer, a vector of unique recipients and their shares and withdrawn amounts, token, amount, start and end times, and optional cancellation timestamp. The payer must authorize creation and cancellation; each recipient must authorize their withdrawals.
 
 ## Storage & TTL
 
-Soroban contract data lives in ledger entries with a time-to-live (TTL). Entries whose TTL runs out are archived and must be restored before use. To prevent long-running streams (such as payroll and vesting) from expiring before recipients withdraw, the contract extends TTLs on each state change:
+Soroban contract data lives in ledger entries with a time-to-live (TTL). The contract uses `TTL_THRESHOLD = 100_000` and `TTL_EXTEND_TO = 500_000`; Soroban may clamp the requested extension to the network's maximum entry TTL.
 
-- **Stream entries** (`DataKey::Stream`): TTL is extended in `save()` and `load()` using constants `STREAM_TTL_THRESHOLD` (100,000 ledgers) and `STREAM_TTL_EXTEND_TO` (200,000 ledgers). The extension only applies when the current TTL is at or below the threshold.
-- **Contract instance storage** (`DataKey::Counter`): TTL is extended in `create_stream()`, `withdraw()`, and `cancel_stream()` using `env.storage().instance().extend_ttl(threshold, extend_to)`.
+- **Persistent stream entries** (`DataKey::Stream`): `load()` extends the entry only when it exists, and `save()` sets the entry and extends its TTL. `load()` is used by stream getters, withdrawals, and cancellation; `save()` is used when a stream is created, withdrawn from, or cancelled. A missing stream does not receive a persistent-entry extension.
+- **Contract instance storage**: `extend_instance_ttl()` renews the instance TTL from `load()`, including for read calls and before a missing-stream error. `create_stream()` also renews it after updating the stream counter. Consequently, calls that load a stream renew instance storage, while standalone storage writes do not each trigger a separate instance extension.
 
-The chosen threshold/extend-to values (100k/200k ledgers ≈ 5.7/11.6 days at ~5s/ledger) cover typical stream durations while keeping TTL management efficient. Each write/read operation implicitly extends the TTL, so as long as the contract remains active, entries stay alive.
+The threshold is the remaining TTL below which the contract requests renewal to the target. At approximately five seconds per ledger, these values represent about 5.7 days and 28.9 days, respectively.
 
 ### TTL Constants
 
 | Constant | Value | Description |
 |---|---|---|
-| `STREAM_TTL_THRESHOLD` | 100,000 ledgers | Extend TTL if current TTL ≤ this value |
-| `STREAM_TTL_EXTEND_TO` | 200,000 ledgers | New TTL value after extension |
+| `TTL_THRESHOLD` | 100,000 ledgers | Remaining TTL below which renewal is requested |
+| `TTL_EXTEND_TO` | 500,000 ledgers | Requested new TTL after renewal |
 
 ## SDK vs. Smart Contract Responsibilities
 

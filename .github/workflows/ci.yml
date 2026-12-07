@@ -47,17 +47,13 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
-
-      - name: Install soroban-cli
-        run: cargo install soroban-cli
+          targets: wasm32v1-none
 
       - name: Build contract
-        run: |
-          cd contracts/streaming
-          cargo build --target wasm32-unknown-unknown --release
+        working-directory: contracts
+        run: cargo build --target wasm32v1-none --release -p streamora-streaming --locked
 
       - name: Run contract tests
         run: |
           cd contracts/streaming
-          cargo test
+          cargo test --locked
